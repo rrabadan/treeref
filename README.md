@@ -2,6 +2,11 @@
 
 Read-only MCP server over a local PageIndex store, for orchestrator/subagent research.
 Queries never call an LLM; only indexing does (by default via your Claude subscription, `claude-code/haiku`).
+
+**Built on [PageIndex](https://github.com/VectifyAI/PageIndex)** (the `pageindex` Python package, MIT, vectorless tree-index RAG by VectifyAI):
+it builds and stores the document trees and page text; this repo adds the HEP-specific layer on top (INSPIRE ingest,
+citation graph, author-list trimming, guarded auto-indexing, MCP serving, agent protocols).
+
 It works with any MCP-capable harness; `.claude/agents/` is only a Claude Code convenience (see Serve).
 
 ## 0. Choose the indexing model (subscription or API keys)
