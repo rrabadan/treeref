@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+# local data: PDFs, the index, abstracts, ledger
+pdfs/
+.pageindex/
+.pageindex_extra/
+# local Claude Code state and project notes
+CLAUDE.md
+.claude/settings.local.json
+.claude/hooks/
+.claude/settings.json

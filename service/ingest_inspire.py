@@ -1,0 +1,132 @@
+"""Fetch HEP literature from InspireHEP, download PDFs, index them with PageIndex.
+
+Always start with --dry-run: indexing spends your Claude subscription
+(observed flash-mode cost: ~3k-7k tokens per page; HEP papers with many
+sections are at the high end, so treat estimates as rough).
+
+  uv run python -m service.ingest_inspire --collaboration ATLAS --year 2023 \
+      --topic higgs --kind paper --max-docs 5 --dry-run
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+
+from . import config, inspire
+from .ingest import ingest_pdf
+
+TOKENS_PER_PAGE = 6000  # observed: 6.6k/page (19-page ATLAS paper), 2.7k/page (15-page NLP paper)
+
+
+class NoPdf(RuntimeError):
+    pass
+
+
+def prepare_record(rec: dict, out_dir: Path) -> tuple[Path, dict]:
+    """Download the record's PDF (cached), write its sidecar and abstract file.
+    Returns (pdf_path, metadata). Raises NoPdf if no valid PDF could be fetched."""
+    pdf = out_dir / f"{inspire.file_stem(rec)}.pdf"
+    if not inspire.fetch_pdf(rec, pdf):
+        raise NoPdf("no valid PDF could be downloaded")
+    meta = inspire.to_metadata(rec, dt.date.today().isoformat())
+    inspire.save_extra(config.EXTRA / "inspire", rec)
+    pdf.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+    return pdf, meta
+
+
+def parse_years(s: str | None) -> tuple[int | None, int | None]:
+    if not s:
+        return None, None
+    a, _, b = s.partition("-")
+    return int(a), int(b or a)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--collaboration", help="e.g. ATLAS, CMS, LHCb")
+    ap.add_argument("--year", help="2023 or 2022-2024")
+    ap.add_argument("--topic", help="title terms, comma-separated (ANDed), e.g. 'higgs,diphoton'")
+    ap.add_argument("--kind", default="paper,note",
+                    help="comma list of: paper, note, thesis, proceedings")
+    ap.add_argument("--category", help="INSPIRE category, e.g. Experiment-HEP")
+    ap.add_argument("--min-citations", type=int)
+    ap.add_argument("--query", help="raw INSPIRE query fragment, ANDed with the rest")
+    ap.add_argument("--max-docs", type=int, default=10)
+    ap.add_argument("--max-pages", type=int, help="skip records longer than this")
+    ap.add_argument("--mode", choices=["flash", "standard"], default="flash")
+    ap.add_argument("--index-model", default=config.INDEX_MODEL,
+                    help="indexing model: claude-code/haiku (subscription, default) or any "
+                         "LiteLLM id with API keys, e.g. gemini/gemini-2.5-flash")
+    ap.add_argument("--keep-authors", action="store_true",
+                    help="do not trim a trailing collaboration author list before indexing")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="list matches and estimated cost; download and index nothing")
+    ap.add_argument("--out", type=Path, default=config.PDF_DIR / "inspire")
+    args = ap.parse_args(argv)
+
+    y0, y1 = parse_years(args.year)
+    q = inspire.build_query(
+        collaboration=args.collaboration, year_from=y0, year_to=y1, topic=args.topic,
+        kinds=tuple(k.strip() for k in args.kind.split(",") if k.strip()),
+        category=args.category, min_citations=args.min_citations, extra=args.query)
+    total, records = inspire.search(q, max_docs=args.max_docs)
+    print(f"INSPIRE query: {q}\n{total} matching records; considering up to {args.max_docs} (most cited first)")
+
+    today = dt.date.today().isoformat()
+    selected, pages = [], 0
+    for rec in records:
+        n = rec.get("number_of_pages") or 0
+        if args.max_pages and n and n > args.max_pages:
+            print(f"  skip {rec['control_number']}: {n} pages > --max-pages")
+            continue
+        if not inspire.pdf_candidates(rec):
+            print(f"  skip {rec['control_number']}: no PDF available")
+            continue
+        selected.append(rec)
+        pages += n
+        print(f"  {rec['control_number']:>8}  {inspire.kind_of(rec):<9} "
+              f"{(rec.get('earliest_date') or '')[:4]}  {n or '?':>4}p  "
+              f"cit={rec.get('citation_count', 0):<5} {inspire._title(rec)[:80]}")
+
+    est = pages * TOKENS_PER_PAGE
+    unknown = sum(1 for r in selected if not r.get("number_of_pages"))
+    print(f"\n{len(selected)} documents, ~{pages} pages, estimated indexing cost ~{est:,} tokens"
+          + (f" (lower bound: {unknown} document(s) have unknown page count)" if unknown else "")
+          + ("" if args.keep_authors else
+             "\nnote: trailing collaboration author lists are trimmed before indexing, so the "
+             "real cost of large collaboration papers is usually well below this estimate"))
+    if args.dry_run or not selected:
+        print("dry run: nothing downloaded or indexed" if args.dry_run else "nothing to do")
+        return 0
+
+    try:
+        config.require_credentials(args.index_model)
+    except config.ModelConfigError as e:
+        raise SystemExit(f"error: {e}")
+    client = config.make_client(args.index_model)
+    counts = {"skipped": 0, "indexed": 0, "reindexed": 0, "failed": 0}
+    spent = 0
+    for rec in selected:
+        stem = inspire.file_stem(rec)
+        try:
+            pdf, meta = prepare_record(rec, args.out)
+            status, tokens = ingest_pdf(client, pdf, meta, args.mode,
+                                        trim_authors=not args.keep_authors,
+                                        model=args.index_model)
+            counts[status] += 1
+            spent += tokens
+            print(f"  {stem}: {status}" + (f" ({tokens:,} tokens)" if tokens else ""), flush=True)
+        except Exception as e:  # one bad record must not abort the run
+            counts["failed"] += 1
+            print(f"  {stem}: FAILED ({e})", file=sys.stderr, flush=True)
+    print(f"\ndone: {counts}; indexing tokens used: {spent:,}")
+    print("If the server is running, call the reload_library tool to pick up new documents.")
+    return 1 if counts["failed"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
