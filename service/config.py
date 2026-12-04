@@ -19,9 +19,10 @@ _load_env()
 
 STORAGE = Path(os.environ.get("HEP_STORAGE", ROOT / ".pageindex"))
 PDF_DIR = Path(os.environ.get("HEP_PDF_DIR", ROOT / "pdfs"))
-EXTRA = Path(os.environ.get("HEP_EXTRA", ROOT / ".pageindex_extra"))  # abstracts, vectors
-LEDGER = EXTRA / "index_ledger.jsonl"                 # audit log of auto-index requests
-DISABLE_AUTO_INDEX = EXTRA / "DISABLE_AUTO_INDEX"      # create this file = kill switch
+# Everything lives under STORAGE; PageIndex itself only touches manifest.json and docs/.
+INSPIRE_DIR = STORAGE / "inspire"                      # abstracts and cached reference lists
+LEDGER = STORAGE / "index_ledger.jsonl"                # audit log of auto-index requests
+DISABLE_AUTO_INDEX = STORAGE / "DISABLE_AUTO_INDEX"    # create this file = kill switch
 INDEX_MODEL = os.environ.get("HEP_INDEX_MODEL", "claude-code/haiku")
 HOST = os.environ.get("HEP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HEP_PORT", "8765"))

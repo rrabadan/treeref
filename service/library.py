@@ -31,7 +31,7 @@ class Library:
             trees, nodes = {}, []
             for d in docs:
                 iid = (d.get("metadata") or {}).get("inspire_id")
-                extra = config.EXTRA / "inspire" / f"{iid}.json"
+                extra = config.INSPIRE_DIR / f"{iid}.json"
                 if iid and extra.exists():
                     try:
                         d["abstract"] = json.loads(extra.read_text()).get("abstract", "")

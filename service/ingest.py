@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 from . import config, trim
@@ -65,8 +66,12 @@ def ingest_pdf(client, pdf: Path, meta: dict, mode: str = "flash",
             return "skipped", 0
         client.delete_document(doc_id)
         status = "reindexed"
-    to_index = trim.materialize(pdf, keep, config.EXTRA / "trimmed") if keep else pdf
-    res = client.submit_document(str(to_index), mode=mode, metadata=meta)
+    if keep:  # the trimmed copy is only an input: PageIndex stores page text, not the PDF
+        with tempfile.TemporaryDirectory(prefix="treeref-") as tmp:
+            res = client.submit_document(str(trim.materialize(pdf, keep, Path(tmp))),
+                                         mode=mode, metadata=meta)
+    else:
+        res = client.submit_document(str(pdf), mode=mode, metadata=meta)
     tokens = (res.get("usage") or {}).get("total_tokens") or 0
     return status, int(tokens)
 

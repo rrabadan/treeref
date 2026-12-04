@@ -170,7 +170,7 @@ def _refs_of(recid: int) -> list[dict]:
     """References of an INSPIRE record, cached in memory and on disk."""
     if recid in _refs_mem:
         return _refs_mem[recid]
-    f = config.EXTRA / "inspire" / f"refs_{recid}.json"
+    f = config.INSPIRE_DIR / f"refs_{recid}.json"
     if f.exists():
         try:
             _refs_mem[recid] = json.loads(f.read_text())

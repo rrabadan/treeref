@@ -32,7 +32,7 @@ def prepare_record(rec: dict, out_dir: Path) -> tuple[Path, dict]:
     if not inspire.fetch_pdf(rec, pdf):
         raise NoPdf("no valid PDF could be downloaded")
     meta = inspire.to_metadata(rec, dt.date.today().isoformat())
-    inspire.save_extra(config.EXTRA / "inspire", rec)
+    inspire.save_extra(config.INSPIRE_DIR, rec)
     pdf.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
     return pdf, meta
 

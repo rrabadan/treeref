@@ -1,7 +1,8 @@
 # TreeRef: retrieval service for HEP literature (PageIndex + MCP + InspireHEP)
 
 Read-only MCP server over a local PageIndex store, for orchestrator/subagent research.
-Queries never call an LLM; only indexing does (via your Claude subscription, `claude-code/haiku`).
+Queries never call an LLM; only indexing does (by default via your Claude subscription, `claude-code/haiku`).
+It works with any MCP-capable harness; `.claude/agents/` is only a Claude Code convenience (see Serve).
 
 ## 0. Choose the indexing model (subscription or API keys)
 Indexing is the only step that calls an LLM, and PageIndex routes it through LiteLLM, so any LiteLLM
@@ -27,7 +28,7 @@ Missing credentials are detected **before** anything is downloaded or spent. Eac
 The index model only summarizes nodes, so a cheap model is enough. Retrieval by agents makes no LLM call here.
 Budgets (`HEP_AUTO_INDEX_*`) are counted in tokens whichever provider is used; for a paid API a token cap is
 a spending cap, so set it deliberately. Only the default route was tested end to end here; API models are
-checked for credentials and wiring, but I had no keys to run them.
+checked for credentials and wiring, but have not been run against a live key.
 
 ## 1. Get documents in
 
@@ -40,12 +41,12 @@ uv run python -m service.ingest_inspire --collaboration ATLAS --year 2022-2024 \
 ```
 Options: `--category Experiment-HEP`, `--min-citations N`, `--max-pages N`, `--query '<raw INSPIRE>'`,
 `--mode standard`. Results are ordered by citation count so `--max-docs` keeps the most cited.
-PDFs and sidecars land in `pdfs/inspire/`; abstracts in `.pageindex_extra/inspire/`.
+PDFs and sidecars land in `pdfs/inspire/`; abstracts in `.pageindex/inspire/`.
 Re-runs skip unchanged files (citation counts changing do not trigger re-indexing).
 
 **Author lists are trimmed.** Collaboration papers end with pages of names and affiliations. Before
 indexing, `service/trim.py` detects a *trailing* author list (local rule, no LLM) and indexes a copy
-without it. Page numbers are unchanged, the original PDF is kept, and the metadata records it
+without it (a temporary file, deleted after indexing). Page numbers are unchanged, the original PDF is kept, and the metadata records it
 (`indexed_pages: "1-8 of 19"`). Measured on one ATLAS paper: 125,837 -> 42,195 indexing tokens.
 Disable with `--keep-authors`. Only trailing lists are removed; a list at the front is left alone.
 
@@ -61,8 +62,18 @@ for collaboration papers the dry-run estimate is an upper bound because it ignor
 ```bash
 uv run python -m service.server     # http://127.0.0.1:8765/mcp (--transport stdio also works)
 ```
-Claude Code reads `.mcp.json` at session start (restart after changes). Subagent:
-`.claude/agents/literature-researcher.md`. Call `reload_library` after ingesting while the server runs.
+Claude Code reads `.mcp.json` at session start (restart after changes). Call `reload_library` after
+ingesting while the server runs. The server `instructions` carry the retrieval rules and the orchestrator loop,
+so any MCP client receives them.
+
+**Subagents.** Claude Code: `.claude/agents/literature-researcher.md` (a verbatim copy of
+[`docs/researcher-protocol.md`](docs/researcher-protocol.md), kept in sync by a test). Other harnesses: use that
+document as the subagent prompt, give it only the read-only tools, and never `request_indexing`.
+
+**Storage** (all under `.pageindex/`, git-ignored): `manifest.json` and `docs/<id>/{doc,pages,tree}.json` are
+PageIndex's own format (written compact; do not reformat in place); `inspire/` abstracts and cached reference
+lists; `index_ledger.jsonl` audit log; `DISABLE_AUTO_INDEX` kill switch. Deleting the folder also deletes the
+audit log and budget history. `pdfs/` holds the source PDFs.
 
 ## Tools
 `list_documents` (kind, collaboration, year, category, min_citations, tags, text, or exact
@@ -85,9 +96,9 @@ For INSPIRE-sourced documents, agents can follow citations and have missing pape
 - **Budget (defaults):** 5 documents and 300k indexing tokens per rolling 24 h, 2 papers per request, at most
   60 pages actually indexed (after author-list trimming, checked after download and before any tokens are spent).
   Override with `HEP_AUTO_INDEX_MAX_DOCS_PER_DAY`, `..._MAX_TOKENS_PER_DAY`, `..._MAX_PER_REQUEST`, `..._MAX_PAGES`.
-- **Kill switch:** `touch .pageindex_extra/DISABLE_AUTO_INDEX` stops new requests and queued papers immediately;
+- **Kill switch:** `touch .pageindex/DISABLE_AUTO_INDEX` stops new requests and queued papers immediately;
   delete the file to re-enable.
-- **Audit:** every request, refusal and outcome is appended to `.pageindex_extra/index_ledger.jsonl`.
+- **Audit:** every request, refusal and outcome is appended to `.pageindex/index_ledger.jsonl`.
 - **Orchestrator-only is enforced by tool allowlists:** `.claude/agents/literature-researcher.md` does not list
   `request_indexing`. Keep it that way for any other subagent definition. A paper a researcher needs but cannot
   find is reported with its `inspire_id`; the orchestrator then calls `request_indexing` and polls `indexing_status`
