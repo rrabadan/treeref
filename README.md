@@ -1,17 +1,52 @@
-# TreeRef: retrieval service for HEP literature (PageIndex + MCP + InspireHEP)
+# TreeRef
 
-Read-only MCP server over a local PageIndex store, for orchestrator/subagent research.
-Queries never call an LLM; only indexing does (by default via your Claude subscription, `claude-code/haiku`).
+A retrieval service that lets AI agents read high-energy-physics (HEP) literature the way a person does:
+find the right paper, open its table of contents, and read only the pages that matter, with exact page citations.
 
-**Built on [PageIndex](https://github.com/VectifyAI/PageIndex)** (the `pageindex` Python package, MIT, vectorless tree-index RAG by VectifyAI):
-it builds and stores the document trees and page text; this repo adds the HEP-specific layer on top (INSPIRE ingest,
-citation graph, author-list trimming, guarded auto-indexing, MCP serving, agent protocols).
+TreeRef is a read-only [MCP](https://modelcontextprotocol.io) server over a local library of PDFs. It is built on
+[PageIndex](https://github.com/VectifyAI/PageIndex) (the `pageindex` Python package, MIT licensed), which turns each
+document into a hierarchical tree index instead of vector chunks. TreeRef adds the HEP-specific layer on top:
+InspireHEP ingest, citation-graph navigation, author-list trimming, guarded auto-indexing, and agent protocols.
 
-It works with any MCP-capable harness; `.claude/agents/` is only a Claude Code convenience (see Serve).
+- **No LLM at query time.** Only indexing calls a model (by default through your Claude subscription, no API key).
+- **Works with any MCP-capable client.** The `.claude/agents/` folder is a Claude Code convenience, not a requirement.
+- **Papers and your own notes.** Published papers and collaboration notes come from INSPIRE with metadata filled in
+  automatically; internal notes are indexed from your own PDFs.
 
-## 0. Choose the indexing model (subscription or API keys)
-Indexing is the only step that calls an LLM, and PageIndex routes it through LiteLLM, so any LiteLLM
-model works. The default needs no key: your Claude subscription via the `claude` CLI.
+## Contents
+1. [Quick start](#quick-start)
+2. [Choose the indexing model](#choose-the-indexing-model)
+3. [Add documents](#add-documents)
+4. [Serve and connect a client](#serve-and-connect-a-client)
+5. [Tools](#tools)
+6. [Agents](#agents)
+7. [Citation graph and auto-indexing](#citation-graph-and-auto-indexing)
+8. [Storage](#storage)
+9. [Limitations](#limitations)
+10. [Development](#development)
+
+## Quick start
+Requirements: Python 3.12+, [uv](https://docs.astral.sh/uv/), and, for the default indexing route, the
+[`claude` CLI](https://claude.com/claude-code) logged in to a Claude account.
+
+```bash
+git clone https://github.com/rrabadan/treeref.git && cd treeref
+uv sync
+
+# 1. Preview what an INSPIRE query would cost, without spending anything
+uv run python -m service.ingest_inspire --collaboration LHCb --year 2026 \
+    --status published --kind paper --max-docs 5 --dry-run
+
+# 2. Index it (same command without --dry-run)
+
+# 3. Serve the library
+uv run python -m service.server        # http://127.0.0.1:8765/mcp
+```
+Then point your MCP client at that URL (see [Serve and connect a client](#serve-and-connect-a-client)).
+
+## Choose the indexing model
+Indexing is the only step that calls an LLM. PageIndex routes it through LiteLLM, so any LiteLLM model works.
+The default needs no key.
 
 | to use | `--index-model` / `HEP_INDEX_MODEL` | credentials |
 |---|---|---|
@@ -22,134 +57,181 @@ model works. The default needs no key: your Claude subscription via the `claude`
 | OpenAI | `gpt-5-mini` | `OPENAI_API_KEY` |
 | OpenRouter / local | `openrouter/<model>`, `ollama/<model>` | `OPENROUTER_API_KEY`, `OLLAMA_API_BASE` |
 
-Put keys in `.env` (copy `.env.example`; it never overrides variables already set in your shell) or the
-environment. Examples:
+Put keys in `.env` (copy `.env.example`; it never overrides variables already set in your shell). Missing
+credentials are detected before anything is downloaded or spent.
+
 ```bash
 uv run python -m service.ingest_inspire --collaboration ATLAS --year 2023 --index-model gemini/gemini-3.5-flash ...
-HEP_INDEX_MODEL=gemini/gemini-3.5-flash uv run python -m service.server   # model used for auto-indexing too
+HEP_INDEX_MODEL=gemini/gemini-3.5-flash uv run python -m service.server    # also used for auto-indexing
 ```
-Note: Gemini models only run in `standard` mode, which needs a section hierarchy; heading-less Letters fail there too (use
-`--max-flat-pages`, see below). `gemini-2.5-flash` is no longer offered to new accounts.
 
-Missing credentials are detected **before** anything is downloaded or spent. Each document's metadata records
-`indexed_with` (provenance only: switching models alone never re-indexes; use `--force` to re-index).
-The index model only summarizes nodes, so a cheap model is enough. Retrieval by agents makes no LLM call here.
-Budgets (`HEP_AUTO_INDEX_*`) are counted in tokens whichever provider is used; for a paid API a token cap is
-a spending cap, so set it deliberately. Only the default route was tested end to end here; API models are
-checked for credentials and wiring, but have not been run against a live key.
+Notes:
+- The model only summarizes tree nodes, so a cheap one is enough.
+- `claude-code/` models index in PageIndex's *flash* mode only. Other providers can also run *standard* mode, which
+  builds the tree with the LLM and needs the document to have a section hierarchy.
+- Each document's metadata records `indexed_with` (provenance only; switching models never re-indexes by itself,
+  use `--force` to re-index).
+- Budgets (`HEP_AUTO_INDEX_*`) are counted in tokens whichever provider is used. For a paid API a token cap is a
+  spending cap, so set it deliberately.
+- API-key routes are checked for credentials and wiring but have not been exercised against a live key.
 
-## 1. Get documents in
+## Add documents
 
-**From InspireHEP** (papers and collaboration notes; metadata is filled in automatically):
+### From InspireHEP
+Papers and collaboration notes, with metadata (collaboration, year, report numbers, DOI, journal, citation count,
+categories) filled in automatically. Always dry-run first, because indexing spends tokens.
+
 ```bash
-# ALWAYS dry-run first: indexing spends your subscription
 uv run python -m service.ingest_inspire --collaboration ATLAS --year 2022-2024 \
     --topic "higgs,diphoton" --kind paper,note --max-docs 10 --dry-run
-# then the same command without --dry-run
 ```
-Filters: `--collaboration LHCb` (exact, same count as the website facet; a comma list `ATLAS,CMS` is OR, with
-sub-groups such as "LHCb RICH" dropped), `--status published|preprint` (published = refereed; preprint = not yet published, has an arXiv id),
-`--journal "Phys.Rev.D"`, `--kind paper` (journal-article type; `proceedings`, `note`, `thesis` are separate kinds; `any` = no type
-filter, which matches the website's "Published" count: LHCb + published = 963),
-`--sort mostcited|mostrecent` (which records `--max-docs` keeps). Example, the 30 most recent published LHCb papers:
-`--collaboration LHCb --kind paper --status published --sort mostrecent --max-docs 30`.
-Documents are downloaded and indexed in parallel (`--workers`, default 4; `1` = sequential). arXiv requests stay
-spaced globally; lower `--workers` if the subscription or API starts rate-limiting.
-Papers without section headings (PRL-style Letters, 10-16 pages) make flash mode fail with "no layout structure";
-`--mode standard` does not help (the model finds no sections either, and `claude-code/` cannot run it).
-Use `--max-flat-pages 40` to accept them as one summarised node per page (PageIndex refuses that past 10 pages).
-Other options: `--category Experiment-HEP`, `--min-citations N`, `--max-pages N`, `--query '<raw INSPIRE>'`,
-`--mode standard`. Results are ordered by citation count so `--max-docs` keeps the most cited.
-PDFs and sidecars land in `pdfs/inspire/`; abstracts in `.pageindex/inspire/`.
-Re-runs skip unchanged files (citation counts changing do not trigger re-indexing).
 
-**Author lists are trimmed.** Collaboration papers end with pages of names and affiliations. Before
-indexing, `service/trim.py` detects a *trailing* author list (local rule, no LLM) and indexes a copy
-without it (a temporary file, deleted after indexing). Page numbers are unchanged, the original PDF is kept, and the metadata records it
-(`indexed_pages: "1-8 of 19"`). Measured on one ATLAS paper: 125,837 -> 42,195 indexing tokens.
-Disable with `--keep-authors`. Only trailing lists are removed; a list at the front is left alone.
+| option | meaning |
+|---|---|
+| `--collaboration LHCb` | exact collaboration, same count as the INSPIRE website facet; `ATLAS,CMS` is an OR (sub-groups such as "LHCb RICH" are dropped) |
+| `--status published\|preprint` | published = refereed; preprint = not yet published and has an arXiv id |
+| `--journal "Phys.Rev.D"` | journal abbreviation |
+| `--kind` | `paper` (journal articles), `note`, `thesis`, `proceedings`, or `any` (no type filter) |
+| `--year`, `--topic`, `--category`, `--min-citations` | further filters |
+| `--sort mostcited\|mostrecent` | which records `--max-docs` keeps |
+| `--query '<raw INSPIRE query>'` | extra raw INSPIRE query terms |
+| `--workers N` | parallel download and indexing (default 4; `1` = sequential) |
+| `--mode flash\|standard`, `--max-pages N`, `--keep-authors` | indexing options |
 
-**Cost:** observed flash-mode indexing was ~2.7k tokens/page (15-page NLP paper) to ~6.6k tokens/page
-(19-page ATLAS paper, before trimming). Notes report no page count, so their estimate is a lower bound;
-for collaboration papers the dry-run estimate is an upper bound because it ignores trimming.
+PDFs and metadata sidecars land in `pdfs/inspire/`; abstracts in `.pageindex/inspire/`. Re-runs skip unchanged
+files (changing citation counts do not trigger re-indexing). arXiv requests are spaced globally; lower `--workers`
+if your model provider starts rate-limiting.
 
-**Stored page text.** PageIndex extracts page text with PyPDF2, which drops special glyphs: in an LHCb analysis
-note `(1.29 ± 0.13 ± 0.10)×10⁻⁵` came out as `(1.290.130:10)10 5`. Documents with `kind: internal_note` are
-therefore stored with pymupdf4llm (markdown with tables, ±, ×, exponents; `service/extract.py`); the tree is still
-built by PageIndex. Papers keep PyPDF2. Override with `--extractor auto|pypdf2|pymupdf4llm`; the choice is recorded
-as `text_extractor` in the metadata, so switching re-indexes. Falls back to PyPDF2 if the page counts differ.
-Note: PyMuPDF is AGPL-licensed; fine for local use, mind it if you redistribute.
+**Author lists are trimmed.** Collaboration papers end with pages of names and affiliations. Before indexing,
+`service/trim.py` detects a *trailing* author list (a local rule, no LLM) and indexes a copy without it. Page numbers
+are unchanged, the original PDF is kept, and the metadata records it (`indexed_pages: "1-8 of 19"`). On a large
+ATLAS paper this cut indexing from about 126k to 42k tokens. Reference pages are kept.
 
-**Your own PDFs** (internal notes, etc.): put them in `pdfs/` with an optional `<name>.meta.json`
-(`{"kind":"internal_note","experiment":"ATLAS","year":2024,"title":"...","tags":["higgs"]}`), then
-`uv run python -m service.ingest`.
-For a single note you can skip the sidecar and use flags (they override it and are written back to it, so a plain
-re-run is a no-op): `uv run python -m service.ingest pdfs/internal/note.pdf --kind internal_note --title "..."
---experiment LHCb --year 2021 --report-number LHCb-ANA-2021-027 --version v1r0 --status draft --tag primary
---summary "..."`; `--set key=value` adds any other field. `--tag primary` marks a main reference. Changing metadata
-re-indexes the document (it is part of the stored record).
+**Papers without section headings** (for example PRL-style Letters of 10 to 16 pages) make flash mode fail with
+"no layout structure". Standard mode does not help, because the model finds no sections either. Use
+`--max-flat-pages 40` to accept them as one summarised node per page (PageIndex refuses that past 10 pages).
+These papers get page-level navigation only.
 
-Metadata added after a document was indexed (`published`, `journal`) or refreshed citation counts can be filled in
-without re-indexing, at no token cost: `uv run python -m service.backfill [--all] [--dry-run]`.
+**Cost.** Flash-mode indexing used roughly 3k to 7k tokens per page in practice, depending on the paper. The dry-run
+estimate is an upper bound for collaboration papers because it ignores author-list trimming.
 
-## 2. Serve
+### Your own PDFs
+Internal notes, theses, or any other PDF. Put them under `pdfs/` with an optional `<name>.meta.json` sidecar:
+```json
+{"kind": "internal_note", "experiment": "ATLAS", "year": 2024, "title": "...", "tags": ["higgs"]}
+```
+then run `uv run python -m service.ingest`. For a single file you can skip the sidecar and use flags, which override
+it and are written back to it:
+
 ```bash
-uv run python -m service.server     # http://127.0.0.1:8765/mcp (--transport stdio also works)
+uv run python -m service.ingest pdfs/internal/note.pdf --kind internal_note --title "Bs to J/psi eta" \
+    --experiment LHCb --year 2021 --report-number LHCb-ANA-2021-027 --version v1r0 --status draft \
+    --tag primary --summary "..."
 ```
-Claude Code reads `.mcp.json` at session start (restart after changes). Call `reload_library` after
-ingesting while the server runs. The server `instructions` carry the retrieval rules and the orchestrator loop,
-so any MCP client receives them.
+`--set key=value` adds any other field, and `--tag primary` marks a main reference. Metadata is part of the stored
+record, so changing it re-indexes the document.
 
-**Subagents.** Claude Code: `.claude/agents/literature-researcher.md` (a verbatim copy of
-[`docs/researcher-protocol.md`](docs/researcher-protocol.md), kept in sync by a test). Other harnesses: use that
-document as the subagent prompt, give it only the read-only tools, and never `request_indexing`.
+Notes are not peer reviewed, so agents are told to cite them with their version and status and to report
+disagreements with published papers instead of picking one. A note's own reference list is its only citation graph.
 
-**Storage** (all under `.pageindex/`, git-ignored): `manifest.json` and `docs/<id>/{doc,pages,tree}.json` are
-PageIndex's own format (written compact; do not reformat in place); `inspire/` abstracts and cached reference
-lists; `index_ledger.jsonl` audit log; `DISABLE_AUTO_INDEX` kill switch. Deleting the folder also deletes the
-audit log and budget history. `pdfs/` holds the source PDFs.
+**Stored page text.** PageIndex extracts page text with PyPDF2, which can drop special glyphs: `(1.29 ± 0.13 ± 0.10)×10⁻⁵`
+may come out as `(1.290.130:10)10 5`. Documents with `kind: internal_note` are therefore stored with
+[pymupdf4llm](https://github.com/pymupdf/PyMuPDF4LLM) (markdown with tables, `±`, `×` and exponents; see
+`service/extract.py`); the tree is still built by PageIndex. Papers keep PyPDF2. Override with
+`--extractor auto|pypdf2|pymupdf4llm`; the choice is recorded as `text_extractor`. It falls back to PyPDF2 if the
+page counts differ. PyMuPDF is AGPL licensed: fine for local use, but check it before redistributing.
+
+### Refreshing metadata
+Fields added after a document was indexed (`published`, `journal`) and citation counts can be refreshed from INSPIRE
+without re-indexing and at no token cost:
+```bash
+uv run python -m service.backfill [--all] [--dry-run]
+```
+
+## Serve and connect a client
+```bash
+uv run python -m service.server                      # HTTP, http://127.0.0.1:8765/mcp
+uv run python -m service.server --transport stdio    # for clients that launch the server themselves
+```
+Example client entry (`.mcp.json` for Claude Code):
+```json
+{"mcpServers": {"treeref": {"type": "http", "url": "http://127.0.0.1:8765/mcp"}}}
+```
+Clients read their MCP configuration at start, so restart after changing it. After ingesting while the server is
+running, call `reload_library`. The server's `instructions` carry the retrieval rules and the orchestrator loop, so
+any MCP client receives them. The server binds to localhost only.
 
 ## Tools
-`list_documents` (kind, collaboration, year, category, min_citations, `published`, `journal`, `doi`, tags, text, or exact
-`arxiv_id` / `inspire_id` / `report_number`) -> `search_tree` (lexical BM25 shortlist of tree nodes)
--> `get_document_structure(doc[, node_id])` -> `get_page_content(doc, pages)`. Cite (document, page).
+Typical flow: `list_documents` → `search_tree` → `get_document_structure` → `get_page_content`, citing (document, page).
 
-## 3. Following the citation graph (unattended)
-For INSPIRE-sourced documents, agents can follow citations and have missing papers indexed
-**without a human in the loop**. Because nobody approves each request, the server enforces the limits
-(`service/autoindex.py`), and an agent cannot change them:
+| tool | purpose |
+|---|---|
+| `list_documents` | filter by kind, collaboration, year, category, min_citations, `published`, `journal`, `doi`, tags, free text, or exact `arxiv_id` / `inspire_id` / `report_number` |
+| `search_tree` | lexical (BM25) shortlist of tree nodes, optionally scoped to documents |
+| `get_document`, `get_document_structure` | document metadata; the tree, or one branch of it |
+| `get_page_content` | exact pages, e.g. `"12-14"` |
+| `get_references`, `get_citations` | citation graph for INSPIRE-sourced documents |
+| `indexing_status` | progress of background indexing jobs and remaining budget |
+| `reload_library` | pick up newly indexed documents |
+| `request_indexing`, `ingest_documents` | orchestrator only, see below |
+
+## Agents
+TreeRef defines two roles, with prompts written to work in any harness:
+
+- **Researchers** answer one focused question and return a cited report. They get the read-only tools only and must
+  never be given `request_indexing`. Prompt: [`docs/researcher-protocol.md`](docs/researcher-protocol.md). For Claude
+  Code, `.claude/agents/literature-researcher.md` is a verbatim copy (a test keeps them in sync).
+- **The orchestrator** spawns researchers in parallel, one sub-question each, and handles papers that are not indexed
+  yet. Protocol: [`docs/orchestrator-protocol.md`](docs/orchestrator-protocol.md).
+
+A researcher that needs a paper that is not in the library returns a structured `BLOCKED` report instead of a final
+answer. The orchestrator requests indexing, waits, and resumes the same named subagent so its progress is kept.
+
+## Citation graph and auto-indexing
+For INSPIRE-sourced documents, agents can follow citations and have missing papers indexed without a human in the loop.
+Because nobody approves each request, the server enforces the limits (`service/autoindex.py`) and an agent cannot
+change them.
 
 | tool | who | what |
 |---|---|---|
-| `get_references(doc, label="54")` | researchers | what "[54]" is, its citation count, whether it is already indexed (`indexed_as`) |
+| `get_references(doc, label="54")` | researchers | what "[54]" is, its citation count, whether it is already indexed |
 | `get_citations(doc, collaboration, min_citations, year_min)` | researchers | later papers citing it, with indexed status |
-| `request_indexing(inspire_ids, reason, source_doc)` | **orchestrator only** | download + index in the background (citation-graph only) |
-| `ingest_documents(documents, mode="flash")` | **orchestrator only** | ingest seed local/uploaded PDFs, `inspire:`/`arxiv:` IDs, or URLs |
+| `request_indexing(inspire_ids, reason, source_doc)` | orchestrator only | download and index in the background (citation graph only) |
+| `ingest_documents(documents, mode="flash")` | orchestrator only | ingest seed local or uploaded PDFs, `inspire:` / `arxiv:` ids, or URLs |
 | `indexing_status(job_id)` | everyone | job progress and remaining budget |
 
-- **Graph-only:** a paper may be requested only if it is cited by, or cites, a document already in the library.
-- **Budget (defaults):** 5 documents and 300k indexing tokens per rolling 24 h, 2 papers per request, at most
-  60 pages actually indexed (after author-list trimming, checked after download and before any tokens are spent).
-  Override with `HEP_AUTO_INDEX_MAX_DOCS_PER_DAY`, `..._MAX_TOKENS_PER_DAY`, `..._MAX_PER_REQUEST`, `..._MAX_PAGES`.
-- **Kill switch:** `touch .pageindex/DISABLE_AUTO_INDEX` stops new requests and queued papers immediately;
-  delete the file to re-enable.
+- **Graph-only:** a paper may be requested only if it cites, or is cited by, a document already in the library.
+- **Budget (defaults):** 5 documents and 300k indexing tokens per rolling 24 hours, 2 papers per request, and at most
+  60 pages actually indexed (after trimming, checked before any tokens are spent). Override with
+  `HEP_AUTO_INDEX_MAX_DOCS_PER_DAY`, `HEP_AUTO_INDEX_MAX_TOKENS_PER_DAY`, `HEP_AUTO_INDEX_MAX_PER_REQUEST`,
+  `HEP_AUTO_INDEX_MAX_PAGES`.
+- **Kill switch:** `touch .pageindex/DISABLE_AUTO_INDEX` stops new requests and queued papers immediately; delete the
+  file to re-enable.
 - **Audit:** every request, refusal and outcome is appended to `.pageindex/index_ledger.jsonl`.
-- **Orchestrator-only is enforced by tool allowlists:** `.claude/agents/literature-researcher.md` does not list
-  `request_indexing`. Keep it that way for any other subagent definition. A paper a researcher needs but cannot
-  find is reported with its `inspire_id`; the orchestrator then calls `request_indexing` and polls `indexing_status`
-  (about 20 s for a 6-page paper; minutes for a long one). The library reloads itself when a paper finishes.
-- **A blocked researcher keeps its work.** It returns a structured BLOCKED report instead of a final answer; after
-  indexing, the orchestrator resumes that same named subagent with `SendMessage`. See
-  [`docs/orchestrator-protocol.md`](docs/orchestrator-protocol.md) (researcher prompt for any harness: [`docs/researcher-protocol.md`](docs/researcher-protocol.md)).
-- Internal notes and other non-INSPIRE documents have no citation graph.
+- **Orchestrator-only is enforced by tool allowlists**, not by the server: keep `request_indexing` out of every
+  researcher definition.
+
+## Storage
+Everything lives under `.pageindex/` (git-ignored): `manifest.json` and `docs/<id>/{doc,pages,tree}.json` are
+PageIndex's own format (written compact; do not reformat in place), `inspire/` holds abstracts and cached reference
+lists, `index_ledger.jsonl` is the audit log, and `DISABLE_AUTO_INDEX` is the kill switch. Deleting the folder also
+deletes the audit log and budget history. `pdfs/` holds the source PDFs.
 
 ## Limitations
-- Indexing is text-based: equations, tables and figures can extract poorly; agents should flag garbled pages.
-- `search_tree` is lexical: reformulation/synonyms matter. Embedding-based routing for large
-  libraries is planned (phase B) and only worth enabling after a recall evaluation.
-- INSPIRE `citation_count` is a snapshot. Be polite to INSPIRE/arXiv: the fetcher honours rate limits
-  and spaces arXiv requests; keep `--max-docs` modest.
-- `mcp` is pinned `<2` (FastMCP API).
+- Indexing is text-based: equations, tables and figures can extract poorly, and agents are told to flag garbled pages.
+  Scanned PDFs need OCR before indexing.
+- `search_tree` is lexical, so reformulations and synonyms matter. For papers indexed as flat per-page nodes it
+  searches page summaries, which can miss specifics such as a particular number or table.
+- Embedding-based routing for very large libraries is not implemented.
+- `citation_count` is a snapshot. Be polite to INSPIRE and arXiv: the fetcher honours rate limits and spaces arXiv
+  requests, so keep `--max-docs` modest.
+- `mcp` is pinned to `<2` (FastMCP API).
 
-## Tests
-`uv run pytest` (no network, no LLM)
+## Development
+```bash
+uv run pytest        # no network, no LLM
+```
+
+## Acknowledgements
+[PageIndex](https://github.com/VectifyAI/PageIndex) by VectifyAI does the document indexing; literature metadata and
+the citation graph come from [InspireHEP](https://inspirehep.net).
