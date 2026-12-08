@@ -46,7 +46,7 @@ def require_credentials(model: str) -> None:
             raise ModelConfigError(
                 f"{model!r} runs on your Claude subscription through the `claude` CLI, "
                 "which was not found on PATH. Install and log in to Claude Code, or choose an "
-                "API model, e.g. --index-model gemini/gemini-2.5-flash")
+                "API model, e.g. --index-model gemini/gemini-3.5-flash")
         return
     import litellm
 

@@ -13,7 +13,8 @@ import argparse
 import datetime as dt
 import json
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import multiprocessing
+from concurrent.futures import Executor, ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 from . import config, inspire
@@ -36,6 +37,26 @@ def prepare_record(rec: dict, out_dir: Path) -> tuple[Path, dict]:
     inspire.save_extra(config.INSPIRE_DIR, rec)
     pdf.with_suffix(".meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
     return pdf, meta
+
+
+_CLIENT = None   # one PageIndex client per worker process
+
+
+def index_job(pdf: str, meta: dict, mode: str, trim_authors: bool, model: str,
+              max_flat_pages: int | None = None) -> tuple[str, int]:
+    """Runs in a worker process. pdfium (used by author-list trimming and PageIndex's flash
+    parser) is not thread-safe: threads crashed with `free(): invalid pointer`. Processes are safe;
+    the store's file lock serialises the final writes."""
+    global _CLIENT
+    if _CLIENT is None:
+        _CLIENT = config.make_client(model)
+    return ingest_pdf(_CLIENT, Path(pdf), meta, mode, trim_authors=trim_authors, model=model,
+                      max_flat_pages=max_flat_pages)
+
+
+def make_executor(workers: int) -> Executor:
+    return ProcessPoolExecutor(max_workers=max(1, workers),
+                               mp_context=multiprocessing.get_context("spawn"))
 
 
 def parse_years(s: str | None) -> tuple[int | None, int | None]:
@@ -65,11 +86,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=4,
                     help="documents downloaded/indexed in parallel (default 4); 1 = sequential. "
                          "Lower it if your subscription or API starts rate-limiting")
+    ap.add_argument("--max-flat-pages", type=int, metavar="N",
+                    help="accept documents without section headings (e.g. PRL-style Letters) as one "
+                         "summarised node per page, up to N pages (PageIndex's own cap is 10)")
     ap.add_argument("--max-pages", type=int, help="skip records longer than this")
     ap.add_argument("--mode", choices=["flash", "standard"], default="flash")
     ap.add_argument("--index-model", default=config.INDEX_MODEL,
                     help="indexing model: claude-code/haiku (subscription, default) or any "
-                         "LiteLLM id with API keys, e.g. gemini/gemini-2.5-flash")
+                         "LiteLLM id with API keys, e.g. gemini/gemini-3.5-flash")
     ap.add_argument("--keep-authors", action="store_true",
                     help="do not trim a trailing collaboration author list before indexing")
     ap.add_argument("--dry-run", action="store_true",
@@ -123,17 +147,21 @@ def main(argv: list[str] | None = None) -> int:
         config.require_credentials(args.index_model)
     except config.ModelConfigError as e:
         raise SystemExit(f"error: {e}")
-    client = config.make_client(args.index_model)
     counts = {"skipped": 0, "indexed": 0, "reindexed": 0, "failed": 0}
     spent = 0
 
-    def work(rec: dict) -> tuple[str, int]:
-        pdf, meta = prepare_record(rec, args.out)
-        return ingest_pdf(client, pdf, meta, args.mode,
-                          trim_authors=not args.keep_authors, model=args.index_model)
-
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        futures = {pool.submit(work, rec): inspire.file_stem(rec) for rec in selected}
+    with make_executor(args.workers) as pool:
+        futures = {}
+        for rec in selected:   # downloads run here (arXiv spacing stays global); indexing in workers
+            stem = inspire.file_stem(rec)
+            try:
+                pdf, meta = prepare_record(rec, args.out)
+                futures[pool.submit(index_job, str(pdf), meta, args.mode,
+                                    not args.keep_authors, args.index_model,
+                                    args.max_flat_pages)] = stem
+            except Exception as e:
+                counts["failed"] += 1
+                print(f"  {stem}: FAILED ({e})", file=sys.stderr, flush=True)
         for fut in as_completed(futures):
             stem = futures[fut]
             try:

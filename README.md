@@ -16,8 +16,8 @@ model works. The default needs no key: your Claude subscription via the `claude`
 | to use | `--index-model` / `HEP_INDEX_MODEL` | credentials |
 |---|---|---|
 | Claude subscription (default) | `claude-code/haiku` | none (logged-in `claude` CLI) |
-| Gemini (Google AI Studio) | `gemini/gemini-2.5-flash` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) |
-| Gemini on Vertex | `vertex_ai/gemini-2.5-flash` | `VERTEXAI_PROJECT`, `VERTEXAI_LOCATION`, gcloud credentials |
+| Gemini (Google AI Studio) | `gemini/gemini-3.5-flash` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) |
+| Gemini on Vertex | `vertex_ai/gemini-3.5-flash` | `VERTEXAI_PROJECT`, `VERTEXAI_LOCATION`, gcloud credentials |
 | Anthropic API | `anthropic/claude-haiku-5-5` | `ANTHROPIC_API_KEY` |
 | OpenAI | `gpt-5-mini` | `OPENAI_API_KEY` |
 | OpenRouter / local | `openrouter/<model>`, `ollama/<model>` | `OPENROUTER_API_KEY`, `OLLAMA_API_BASE` |
@@ -25,9 +25,12 @@ model works. The default needs no key: your Claude subscription via the `claude`
 Put keys in `.env` (copy `.env.example`; it never overrides variables already set in your shell) or the
 environment. Examples:
 ```bash
-uv run python -m service.ingest_inspire --collaboration ATLAS --year 2023 --index-model gemini/gemini-2.5-flash ...
-HEP_INDEX_MODEL=gemini/gemini-2.5-flash uv run python -m service.server   # model used for auto-indexing too
+uv run python -m service.ingest_inspire --collaboration ATLAS --year 2023 --index-model gemini/gemini-3.5-flash ...
+HEP_INDEX_MODEL=gemini/gemini-3.5-flash uv run python -m service.server   # model used for auto-indexing too
 ```
+Note: Gemini models only run in `standard` mode, which needs a section hierarchy; heading-less Letters fail there too (use
+`--max-flat-pages`, see below). `gemini-2.5-flash` is no longer offered to new accounts.
+
 Missing credentials are detected **before** anything is downloaded or spent. Each document's metadata records
 `indexed_with` (provenance only: switching models alone never re-indexes; use `--force` to re-index).
 The index model only summarizes nodes, so a cheap model is enough. Retrieval by agents makes no LLM call here.
@@ -52,6 +55,9 @@ filter, which matches the website's "Published" count: LHCb + published = 963),
 `--collaboration LHCb --kind paper --status published --sort mostrecent --max-docs 30`.
 Documents are downloaded and indexed in parallel (`--workers`, default 4; `1` = sequential). arXiv requests stay
 spaced globally; lower `--workers` if the subscription or API starts rate-limiting.
+Papers without section headings (PRL-style Letters, 10-16 pages) make flash mode fail with "no layout structure";
+`--mode standard` does not help (the model finds no sections either, and `claude-code/` cannot run it).
+Use `--max-flat-pages 40` to accept them as one summarised node per page (PageIndex refuses that past 10 pages).
 Other options: `--category Experiment-HEP`, `--min-citations N`, `--max-pages N`, `--query '<raw INSPIRE>'`,
 `--mode standard`. Results are ordered by citation count so `--max-docs` keeps the most cited.
 PDFs and sidecars land in `pdfs/inspire/`; abstracts in `.pageindex/inspire/`.
@@ -82,6 +88,9 @@ re-run is a no-op): `uv run python -m service.ingest pdfs/internal/note.pdf --ki
 --experiment LHCb --year 2021 --report-number LHCb-ANA-2021-027 --version v1r0 --status draft --tag primary
 --summary "..."`; `--set key=value` adds any other field. `--tag primary` marks a main reference. Changing metadata
 re-indexes the document (it is part of the stored record).
+
+Metadata added after a document was indexed (`published`, `journal`) or refreshed citation counts can be filled in
+without re-indexing, at no token cost: `uv run python -m service.backfill [--all] [--dry-run]`.
 
 ## 2. Serve
 ```bash

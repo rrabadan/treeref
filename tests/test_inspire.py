@@ -176,12 +176,15 @@ def test_ingest_runs_in_parallel_and_isolates_failures(monkeypatch, capsys):
         time.sleep(0.15)
         with lock:
             active -= 1
-        if pdf == 3:
+        if str(pdf) == "3":
             raise RuntimeError("boom")
         return "indexed", 10
 
+    from concurrent.futures import ThreadPoolExecutor
     monkeypatch.setattr(ii, "prepare_record", fake_prepare)
     monkeypatch.setattr(ii, "ingest_pdf", fake_ingest)
+    monkeypatch.setattr(ii, "_CLIENT", object())
+    monkeypatch.setattr(ii, "make_executor", lambda w: ThreadPoolExecutor(max_workers=w))
     rc = ii.main(["--collaboration", "X", "--workers", "3", "--max-docs", "6"])
     out = capsys.readouterr()
     assert rc == 1 and peak > 1

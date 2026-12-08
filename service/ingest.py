@@ -89,7 +89,8 @@ def _stable(meta: dict) -> dict:
 
 def ingest_pdf(client, pdf: Path, meta: dict, mode: str = "flash",
                force: bool = False, trim_authors: bool = True,
-               model: str = "", extractor: str = "auto") -> tuple[str, int]:
+               model: str = "", extractor: str = "auto",
+               max_flat_pages: int | None = None) -> tuple[str, int]:
     """Index one PDF. Returns (status, tokens) with status in
     {"skipped", "indexed", "reindexed"}. Skips when file hash and stable metadata match.
 
@@ -97,6 +98,11 @@ def ingest_pdf(client, pdf: Path, meta: dict, mode: str = "flash",
     indexed copy (see service/trim.py). The hash is of the ORIGINAL file (a
     re-saved subset is not byte-reproducible); the trim decision is part of the
     metadata, so a changed rule or file triggers a re-index."""
+    if max_flat_pages:
+        # Letters without section headings get one "Page N" node per page; PageIndex refuses
+        # that past 10 pages. Raising the cap keeps them (with per-page summaries).
+        from pageindex.flash import api as flash_api
+        flash_api.FLAT_TREE_MAX_NODES = max(flash_api.FLAT_TREE_MAX_NODES, max_flat_pages)
     meta = {k: v for k, v in meta.items()
             if k not in ("indexed_pages", "trimmed", "trim_version")}
     meta["sha256"] = sha256(pdf)
@@ -140,6 +146,9 @@ def main() -> None:
                          "LiteLLM id with API keys, e.g. gemini/gemini-2.5-flash")
     ap.add_argument("--keep-authors", action="store_true",
                     help="do not trim a trailing collaboration author list")
+    ap.add_argument("--max-flat-pages", type=int, metavar="N",
+                    help="accept documents without section headings as one summarised node per "
+                         "page, up to N pages (PageIndex's own cap is 10)")
     ap.add_argument("--extractor", choices=["auto", "pypdf2", extract.NAME], default="auto",
                     help="stored page-text extractor; auto = pymupdf4llm for internal notes "
                          "(keeps symbols, numbers, tables), PyPDF2 otherwise")
@@ -166,7 +175,7 @@ def main() -> None:
                 json.dumps(meta, ensure_ascii=False, indent=2))
         status, tokens = ingest_pdf(client, pdf, meta, args.mode, args.force,
                                       trim_authors=not args.keep_authors, model=args.index_model,
-                                      extractor=args.extractor)
+                                      extractor=args.extractor, max_flat_pages=args.max_flat_pages)
         print(f"{status}" + (f" ({tokens} tokens)" if tokens else ""))
 
 
