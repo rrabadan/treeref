@@ -94,7 +94,8 @@ For INSPIRE-sourced documents, agents can follow citations and have missing pape
 |---|---|---|
 | `get_references(doc, label="54")` | researchers | what "[54]" is, its citation count, whether it is already indexed (`indexed_as`) |
 | `get_citations(doc, collaboration, min_citations, year_min)` | researchers | later papers citing it, with indexed status |
-| `request_indexing(inspire_ids, reason, source_doc)` | **orchestrator only** | download + index in the background |
+| `request_indexing(inspire_ids, reason, source_doc)` | **orchestrator only** | download + index in the background (citation-graph only) |
+| `ingest_documents(documents, mode="flash")` | **orchestrator only** | ingest seed local/uploaded PDFs, `inspire:`/`arxiv:` IDs, or URLs |
 | `indexing_status(job_id)` | everyone | job progress and remaining budget |
 
 - **Graph-only:** a paper may be requested only if it is cited by, or cites, a document already in the library.

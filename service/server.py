@@ -12,7 +12,7 @@ from typing import Optional
 from mcp.server.fastmcp import FastMCP
 from pageindex.agent_tools import call_tool
 
-from . import autoindex, catalog, config, inspire, trim
+from . import autoindex, catalog, config, inspire, seed_ingest, trim
 from .ingest import ingest_pdf
 from .ingest_inspire import prepare_record
 from .library import Library
@@ -207,12 +207,21 @@ def _pages_to_index(pdf) -> int:
 
 
 def _ingest_for_auto(pdf, meta):
+    return _ingest_for_seed(pdf, meta, "flash", False)
+
+
+def _ingest_for_seed(pdf, meta, mode: str = "flash", force: bool = False):
     global _worker_client
     if _worker_client is None:
         config.require_credentials(config.INDEX_MODEL)   # clear error in the job, before any spend
         _worker_client = config.make_client()
-    return ingest_pdf(_worker_client, pdf, meta, "flash", trim_authors=True,
-                      model=config.INDEX_MODEL)
+    return ingest_pdf(_worker_client, pdf, meta, mode, force=force,
+                      trim_authors=True, model=config.INDEX_MODEL)
+
+
+def _search_inspire_arxiv(arxiv_id: str) -> Optional[dict]:
+    _, recs = inspire.search(f"eprint:{arxiv_id}", max_docs=1)
+    return next(recs, None)
 
 
 def auto() -> autoindex.AutoIndexer:
@@ -317,6 +326,32 @@ def request_indexing(inspire_ids: list[int], reason: str, source_doc: Optional[s
 def indexing_status(job_id: Optional[str] = None) -> str:
     """Progress of an indexing job (or the last few), plus the remaining auto-index budget."""
     return json.dumps(auto().status(job_id), ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+def ingest_documents(documents: list[dict], mode: str = "flash") -> str:
+    """ORCHESTRATOR ONLY. Ingest seed documents into the PageIndex library without the
+    citation-graph restriction. Each entry accepts either a local/shared PDF `source` path,
+    an `inspire:<id>` / `arxiv:<id>` / `https://...` URL, an already-indexed doc name, or
+    inline `filename` + `content_base64` for remote clients. Optional: `kind`, `tags`,
+    `metadata`, `force`. Idempotent by SHA-256; reloads library automatically."""
+    out = seed_ingest.ingest_seed_documents(
+        documents,
+        mode=mode,
+        pdf_dir=config.PDF_DIR,
+        disable_file=config.DISABLE_AUTO_INDEX,
+        ledger=autoindex.Ledger(config.LEDGER),
+        policy=autoindex.Policy.from_env(),
+        by_name=lambda name: lib().by_name(name),
+        fetch_inspire_record=inspire.get_record,
+        search_inspire_arxiv=_search_inspire_arxiv,
+        prepare_inspire=lambda rec: prepare_record(rec, config.PDF_DIR / "inspire"),
+        download_url=inspire._download,
+        pages_to_index=_pages_to_index,
+        ingest_fn=_ingest_for_seed,
+        on_change=lambda: lib().reload(),
+    )
+    return json.dumps(out, ensure_ascii=False, indent=1)
 
 
 @mcp.tool()
