@@ -36,13 +36,13 @@ def test_build_query_matches_verified_syntax():
                             topic="higgs, higgs boson", kinds=("paper",),
                             category="Experiment-HEP", min_citations=50)
     assert q == ('collaboration:ATLAS and date 2022->2024 and t higgs and t "higgs boson" '
-                 "and tc p and inspire_categories.term:Experiment-HEP and topcite 50+")
+                 "and document_type:article and inspire_categories.term:Experiment-HEP and topcite 50+")
 
 
 def test_build_query_kinds_and_single_year():
     q = inspire.build_query(collaboration="CMS", year_from=2023, year_to=2023,
                             kinds=("paper", "note"))
-    assert q == "collaboration:CMS and date 2023 and (tc p or tc note)"
+    assert q == "collaboration:CMS and date 2023 and (document_type:article or tc note)"
 
 
 def test_build_query_rejects_empty_and_bad_kind():
@@ -110,3 +110,80 @@ def test_filters_on_inspire_metadata():
     assert names(report_number="cms-pas-hig-20-002") == ["b.pdf"]
     assert names(inspire_id=2646683) == ["b.pdf"]
     assert names(text="invisible") == ["a.pdf"]  # abstract is searchable
+
+
+def test_build_query_multi_collaboration_status_journal():
+    q = inspire.build_query(collaboration="ATLAS, CMS", status="published",
+                            journal="Phys.Rev.D", kinds=("paper",))
+    assert q == ('(collaboration:ATLAS or collaboration:CMS) and refereed:true '
+                 'and j "Phys.Rev.D" and document_type:article')
+    assert "not refereed:true" in inspire.build_query(collaboration="LHCb", status="preprint")
+    with pytest.raises(ValueError):
+        inspire.build_query(collaboration="LHCb", status="draft")
+
+
+def test_to_metadata_published_and_journal():
+    rec = {"control_number": 5, "titles": [{"title": "t"}], "document_type": ["article"],
+           "refereed": True, "publication_info": [{"journal_title": "Phys.Rev.D"}]}
+    m = inspire.to_metadata(rec, "2026-01-01")
+    assert m["published"] is True and m["journal"] == "Phys.Rev.D"
+    assert inspire.to_metadata({**rec, "refereed": False}, "x")["published"] is False
+
+
+def test_collaboration_names_and_search_facets(monkeypatch):
+    assert inspire.collaboration_names("ATLAS, CMS,") == ["ATLAS", "CMS"]
+    seen = {}
+
+    class R:
+        status_code = 200
+        headers = {}
+        def json(self):
+            return {"hits": {"total": 3, "hits": [
+                {"metadata": {"control_number": 1, "collaborations": [{"value": "LHCb RICH"}]}},
+                {"metadata": {"control_number": 2, "collaborations": [{"value": "LHCb"}]}},
+                {"metadata": {"control_number": 3, "collaborations": [{"value": "CMS"}]}}]},
+                    "links": {}}
+
+    def fake_get(url, params=None, **kw):
+        seen.update(params or {})
+        return R()
+    monkeypatch.setattr(inspire, "_get", fake_get)
+    total, it = inspire.search("q", max_docs=5, facets={"collaboration": "LHCb"},
+                               only_collaborations=["LHCb", "CMS"])
+    assert seen["collaboration"] == "LHCb"
+    assert [r["control_number"] for r in it] == [2, 3]   # sub-group dropped
+
+
+def test_ingest_runs_in_parallel_and_isolates_failures(monkeypatch, capsys):
+    import threading, time
+    from service import ingest_inspire as ii
+    recs = [{"control_number": i, "titles": [{"title": "t"}], "number_of_pages": 5,
+             "documents": [{"url": "http://x", "fulltext": True}]} for i in range(1, 7)]
+    monkeypatch.setattr(ii.inspire, "search", lambda *a, **k: (6, iter(recs)))
+    monkeypatch.setattr(ii.inspire, "pdf_candidates", lambda r: ["u"])
+    monkeypatch.setattr(ii.config, "require_credentials", lambda m: None)
+    monkeypatch.setattr(ii.config, "make_client", lambda m: object())
+    active, peak, lock = 0, 0, threading.Lock()
+
+    def fake_prepare(rec, out):
+        return rec["control_number"], {}
+
+    def fake_ingest(client, pdf, meta, mode, **kw):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.15)
+        with lock:
+            active -= 1
+        if pdf == 3:
+            raise RuntimeError("boom")
+        return "indexed", 10
+
+    monkeypatch.setattr(ii, "prepare_record", fake_prepare)
+    monkeypatch.setattr(ii, "ingest_pdf", fake_ingest)
+    rc = ii.main(["--collaboration", "X", "--workers", "3", "--max-docs", "6"])
+    out = capsys.readouterr()
+    assert rc == 1 and peak > 1
+    assert "'indexed': 5" in out.out and "'failed': 1" in out.out
+    assert "tokens used: 50" in out.out

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -19,16 +20,21 @@ FIELDS = ",".join([
     "titles", "abstracts", "arxiv_eprints", "control_number", "collaborations",
     "earliest_date", "citation_count", "number_of_pages", "documents",
     "inspire_categories", "dois", "document_type", "report_numbers",
-    "publication_info", "keywords",
+    "publication_info", "keywords", "refereed",
 ])
-# kind -> INSPIRE type-code
-TYPE_CODES = {"paper": "p", "note": "note", "thesis": "t", "proceedings": "c"}
+# kind -> INSPIRE query fragment. "paper" is the journal-article document type; whether it is
+# *published* (refereed) is a separate filter (`status`), since `tc p` mixes in published proceedings.
+TYPE_CODES = {"paper": "document_type:article", "note": "tc note", "thesis": "tc t",
+              "proceedings": "tc c"}
+# published = refereed (the INSPIRE "published" facet); preprint = not refereed, with an arXiv id
+STATUS = {"published": "refereed:true", "preprint": "(not refereed:true and arxiv_eprints.value:*)"}
 # INSPIRE document_type -> our kind
 KIND_OF = {"article": "paper", "note": "note", "thesis": "thesis",
            "conference paper": "proceedings", "proceedings": "proceedings"}
 
 _ARXIV_MIN_GAP = 3.0
 _last_arxiv = 0.0
+_arxiv_lock = threading.Lock()   # downloads run in parallel; arXiv spacing is global
 
 
 class InspireError(RuntimeError):
@@ -37,14 +43,30 @@ class InspireError(RuntimeError):
 
 # ── query ──
 
+def collaboration_names(collaboration: Optional[str]) -> list[str]:
+    return [c.strip() for c in (collaboration or "").split(",") if c.strip()]
+
+
 def build_query(*, collaboration: Optional[str] = None,
                 year_from: Optional[int] = None, year_to: Optional[int] = None,
                 topic: Optional[str] = None, kinds: tuple[str, ...] = ("paper", "note"),
                 category: Optional[str] = None, min_citations: Optional[int] = None,
-                extra: Optional[str] = None) -> str:
+                extra: Optional[str] = None, status: Optional[str] = None,
+                journal: Optional[str] = None) -> str:
+    """`collaboration` may be a comma list (OR); note INSPIRE also matches sub-groups
+    (e.g. "LHCb" includes "LHCb RICH"). `status`: published | preprint | None (any).
+    `journal` is an INSPIRE journal abbreviation, e.g. "Phys.Rev.D"."""
     parts: list[str] = []
     if collaboration:
-        parts.append(f"collaboration:{collaboration}")
+        names = [c.strip() for c in collaboration.split(",") if c.strip()]
+        terms = [f'collaboration:"{n}"' if " " in n else f"collaboration:{n}" for n in names]
+        parts.append(terms[0] if len(terms) == 1 else "(" + " or ".join(terms) + ")")
+    if status:
+        if status not in STATUS:
+            raise ValueError(f"unknown status {status!r}; choose from {sorted(STATUS)}")
+        parts.append(STATUS[status])
+    if journal:
+        parts.append(f'j "{journal}"')
     if year_from and year_to and year_from != year_to:
         parts.append(f"date {year_from}->{year_to}")
     elif year_from or year_to:
@@ -59,7 +81,7 @@ def build_query(*, collaboration: Optional[str] = None,
         for k in kinds:
             if k not in TYPE_CODES:
                 raise ValueError(f"unknown kind {k!r}; choose from {sorted(TYPE_CODES)}")
-            codes.append(f"tc {TYPE_CODES[k]}")
+            codes.append(TYPE_CODES[k])
         parts.append(codes[0] if len(codes) == 1 else "(" + " or ".join(codes) + ")")
     if category:
         parts.append(f"inspire_categories.term:{category}")
@@ -91,9 +113,15 @@ def _get(url: str, *, params: Optional[dict] = None, stream: bool = False,
 
 
 def search(query: str, max_docs: int = 50, sort: str = "mostcited",
-           page_size: int = 25) -> tuple[int, Iterator[dict]]:
-    """Return (total_hits, iterator of records' `metadata` dicts, up to max_docs)."""
-    params = {"q": query, "sort": sort, "size": min(page_size, max_docs), "fields": FIELDS}
+           page_size: int = 25, facets: Optional[dict[str, str]] = None,
+           only_collaborations: Optional[list[str]] = None) -> tuple[int, Iterator[dict]]:
+    """Return (total_hits, iterator of records' `metadata` dicts, up to max_docs).
+    `facets` are INSPIRE facet filters as on the website (e.g. {"collaboration": "LHCb"} is an
+    *exact* collaboration match, unlike the `collaboration:` query term, which includes sub-groups).
+    `only_collaborations` additionally drops records with none of these exact collaborations."""
+    params = {"q": query, "sort": sort, "size": min(page_size, max_docs), "fields": FIELDS,
+              **(facets or {})}
+    want = {c.lower() for c in only_collaborations or []}
     r = _get(API, params=params)
     if r.status_code != 200:
         raise InspireError(f"INSPIRE query failed (HTTP {r.status_code}): {r.text[:200]}")
@@ -106,6 +134,9 @@ def search(query: str, max_docs: int = 50, sort: str = "mostcited",
             for h in page["hits"]["hits"]:
                 if n >= max_docs:
                     return
+                if want and not want & {c["value"].lower()
+                                        for c in h["metadata"].get("collaborations") or []}:
+                    continue
                 n += 1
                 yield h["metadata"]
             nxt = page.get("links", {}).get("next")
@@ -158,6 +189,9 @@ def to_metadata(rec: dict, fetched_on: str) -> dict[str, Any]:
         "arxiv_id": arxiv_id(rec),
         "report_numbers": [r["value"] for r in rec.get("report_numbers") or []],
         "dois": [d["value"] for d in rec.get("dois") or []],
+        "published": bool(rec.get("refereed")),
+        "journal": next((p["journal_title"] for p in rec.get("publication_info") or []
+                         if p.get("journal_title")), None),
         "citation_count": rec.get("citation_count"),
         "citation_count_on": fetched_on,
         "categories": cats,
@@ -195,10 +229,11 @@ def pdf_candidates(rec: dict) -> list[str]:
 def _download(url: str, max_bytes: int = 200 * 1024 * 1024) -> Optional[bytes]:
     global _last_arxiv
     if "arxiv.org" in url:
-        wait = _ARXIV_MIN_GAP - (time.time() - _last_arxiv)
-        if wait > 0:
-            time.sleep(wait)
-        _last_arxiv = time.time()
+        with _arxiv_lock:
+            wait = _ARXIV_MIN_GAP - (time.time() - _last_arxiv)
+            if wait > 0:
+                time.sleep(wait)
+            _last_arxiv = time.time()
     r = _get(url, stream=True)
     if r.status_code != 200:
         return None

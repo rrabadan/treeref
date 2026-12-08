@@ -11,7 +11,7 @@ from pathlib import Path
 from . import config, trim
 
 # Fields that legitimately change between INSPIRE fetches; never a reason to re-index.
-VOLATILE_KEYS = ("citation_count", "citation_count_on", "indexed_with")
+VOLATILE_KEYS = ("citation_count", "citation_count_on", "indexed_with", "published", "journal")
 
 
 def sha256(path: Path) -> str:

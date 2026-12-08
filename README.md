@@ -44,7 +44,15 @@ uv run python -m service.ingest_inspire --collaboration ATLAS --year 2022-2024 \
     --topic "higgs,diphoton" --kind paper,note --max-docs 10 --dry-run
 # then the same command without --dry-run
 ```
-Options: `--category Experiment-HEP`, `--min-citations N`, `--max-pages N`, `--query '<raw INSPIRE>'`,
+Filters: `--collaboration LHCb` (exact, same count as the website facet; a comma list `ATLAS,CMS` is OR, with
+sub-groups such as "LHCb RICH" dropped), `--status published|preprint` (published = refereed; preprint = not yet published, has an arXiv id),
+`--journal "Phys.Rev.D"`, `--kind paper` (journal-article type; `proceedings`, `note`, `thesis` are separate kinds; `any` = no type
+filter, which matches the website's "Published" count: LHCb + published = 963),
+`--sort mostcited|mostrecent` (which records `--max-docs` keeps). Example, the 30 most recent published LHCb papers:
+`--collaboration LHCb --kind paper --status published --sort mostrecent --max-docs 30`.
+Documents are downloaded and indexed in parallel (`--workers`, default 4; `1` = sequential). arXiv requests stay
+spaced globally; lower `--workers` if the subscription or API starts rate-limiting.
+Other options: `--category Experiment-HEP`, `--min-citations N`, `--max-pages N`, `--query '<raw INSPIRE>'`,
 `--mode standard`. Results are ordered by citation count so `--max-docs` keeps the most cited.
 PDFs and sidecars land in `pdfs/inspire/`; abstracts in `.pageindex/inspire/`.
 Re-runs skip unchanged files (citation counts changing do not trigger re-indexing).
@@ -81,7 +89,7 @@ lists; `index_ledger.jsonl` audit log; `DISABLE_AUTO_INDEX` kill switch. Deletin
 audit log and budget history. `pdfs/` holds the source PDFs.
 
 ## Tools
-`list_documents` (kind, collaboration, year, category, min_citations, tags, text, or exact
+`list_documents` (kind, collaboration, year, category, min_citations, `published`, `journal`, `doi`, tags, text, or exact
 `arxiv_id` / `inspire_id` / `report_number`) -> `search_tree` (lexical BM25 shortlist of tree nodes)
 -> `get_document_structure(doc[, node_id])` -> `get_page_content(doc, pages)`. Cite (document, page).
 

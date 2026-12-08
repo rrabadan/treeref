@@ -91,17 +91,22 @@ def list_documents(kind: Optional[str] = None, experiment: Optional[str] = None,
                    category: Optional[str] = None,
                    inspire_id: Optional[int] = None,
                    arxiv_id: Optional[str] = None,
-                   report_number: Optional[str] = None) -> str:
+                   report_number: Optional[str] = None,
+                   published: Optional[bool] = None,
+                   journal: Optional[str] = None,
+                   doi: Optional[str] = None) -> str:
     """Filter the library by metadata. `kind`: paper | note | thesis | proceedings |
     internal_note. `collaboration` e.g. ATLAS/CMS; `category` e.g. Experiment-HEP;
-    `min_citations` uses an INSPIRE snapshot. `text` must match (all words) in name,
+    `published` true = refereed/journal-published, false = preprint only; `journal` e.g.
+    "Phys.Rev.D" (substring); `doi` exact lookup. `min_citations` uses an INSPIRE snapshot. `text` must match (all words) in name,
     title, abstract, description or tags. `inspire_id`/`arxiv_id`/`report_number`
     (e.g. CMS-PAS-HIG-20-002) look up a specific document."""
     hits = catalog.filter_documents(
         lib().docs, kind=kind, experiment=experiment, year_min=year_min,
         year_max=year_max, tags_any=tags_any, tags_all=tags_all, text=text,
         collaboration=collaboration, min_citations=min_citations, category=category,
-        inspire_id=inspire_id, arxiv_id=arxiv_id, report_number=report_number)
+        inspire_id=inspire_id, arxiv_id=arxiv_id, report_number=report_number,
+        published=published, journal=journal, doi=doi)
     return json.dumps({"count": len(hits), "documents": [_slim(d) for d in hits]},
                       ensure_ascii=False, indent=1)
 

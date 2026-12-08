@@ -43,6 +43,9 @@ def filter_documents(
     inspire_id: Optional[int] = None,
     arxiv_id: Optional[str] = None,
     report_number: Optional[str] = None,
+    published: Optional[bool] = None,
+    doi: Optional[str] = None,
+    journal: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Filter document entries ({id, name, description, metadata, abstract?, ...}).
     `collaboration` is an alias of `experiment` (matches any listed collaboration)."""
@@ -68,6 +71,12 @@ def filter_documents(
         if arxiv_id and str(m.get("arxiv_id", "")).lower() != arxiv_id.lower().removeprefix("arxiv:"):
             continue
         if report_number and report_number.lower() not in _as_set(m.get("report_numbers")):
+            continue
+        if published is not None and bool(m.get("published")) != published:
+            continue
+        if doi and doi.lower().removeprefix("https://doi.org/") not in _as_set(m.get("dois")):
+            continue
+        if journal and journal.lower() not in str(m.get("journal", "")).lower():
             continue
         year = m.get("year")
         if year_min is not None and not (isinstance(year, int) and year >= year_min):

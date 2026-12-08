@@ -75,3 +75,17 @@ def test_single_wrapper_root_is_left_out_of_breadcrumbs():
     # several top-level nodes: nothing is dropped
     paths = {n["node_id"]: n["path"] for n in catalog.flatten_tree(TREE, "d", "x")}
     assert paths["0002"] == "Systematic uncertainties > Jet energy scale"
+
+
+def test_filter_published_and_journal():
+    docs = [{"id": "a", "name": "a", "metadata": {"published": True, "journal": "Phys.Rev.D"}},
+            {"id": "b", "name": "b", "metadata": {"published": False}}]
+    assert [d["id"] for d in catalog.filter_documents(docs, published=True)] == ["a"]
+    assert [d["id"] for d in catalog.filter_documents(docs, published=False)] == ["b"]
+    assert [d["id"] for d in catalog.filter_documents(docs, journal="phys.rev")] == ["a"]
+
+
+def test_filter_doi():
+    docs = [{"id": "a", "name": "a", "metadata": {"dois": ["10.1/abc"]}},
+            {"id": "b", "name": "b", "metadata": {}}]
+    assert [d["id"] for d in catalog.filter_documents(docs, doi="https://doi.org/10.1/ABC")] == ["a"]
