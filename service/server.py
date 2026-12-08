@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
@@ -382,7 +383,10 @@ def main() -> None:
     ap.add_argument("--transport", choices=["http", "stdio"], default="http")
     args = ap.parse_args()
     lib()  # warm cache; fail fast if the store is unreadable
-    mcp.run(transport="streamable-http" if args.transport == "http" else "stdio")
+    try:
+        mcp.run(transport="streamable-http" if args.transport == "http" else "stdio")
+    except KeyboardInterrupt:   # Ctrl-C: asyncio re-raises it after cancelling the loop
+        print("TreeRef server stopped", file=sys.stderr)
 
 
 if __name__ == "__main__":
