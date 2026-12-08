@@ -65,5 +65,9 @@ def make_client(index_model: str | None = None):
     """Local-mode PageIndex client. Queries never call an LLM; only ingestion does."""
     from pageindex import PageIndexClient
 
-    return PageIndexClient(index={"model": index_model or INDEX_MODEL,
-                                  "storage_path": str(STORAGE)})
+    from . import extract
+
+    client = PageIndexClient(index={"model": index_model or INDEX_MODEL,
+                                    "storage_path": str(STORAGE)})
+    extract.install(client)
+    return client

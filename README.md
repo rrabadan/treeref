@@ -67,9 +67,21 @@ Disable with `--keep-authors`. Only trailing lists are removed; a list at the fr
 (19-page ATLAS paper, before trimming). Notes report no page count, so their estimate is a lower bound;
 for collaboration papers the dry-run estimate is an upper bound because it ignores trimming.
 
+**Stored page text.** PageIndex extracts page text with PyPDF2, which drops special glyphs: in an LHCb analysis
+note `(1.29 ± 0.13 ± 0.10)×10⁻⁵` came out as `(1.290.130:10)10 5`. Documents with `kind: internal_note` are
+therefore stored with pymupdf4llm (markdown with tables, ±, ×, exponents; `service/extract.py`); the tree is still
+built by PageIndex. Papers keep PyPDF2. Override with `--extractor auto|pypdf2|pymupdf4llm`; the choice is recorded
+as `text_extractor` in the metadata, so switching re-indexes. Falls back to PyPDF2 if the page counts differ.
+Note: PyMuPDF is AGPL-licensed; fine for local use, mind it if you redistribute.
+
 **Your own PDFs** (internal notes, etc.): put them in `pdfs/` with an optional `<name>.meta.json`
 (`{"kind":"internal_note","experiment":"ATLAS","year":2024,"title":"...","tags":["higgs"]}`), then
 `uv run python -m service.ingest`.
+For a single note you can skip the sidecar and use flags (they override it and are written back to it, so a plain
+re-run is a no-op): `uv run python -m service.ingest pdfs/internal/note.pdf --kind internal_note --title "..."
+--experiment LHCb --year 2021 --report-number LHCb-ANA-2021-027 --version v1r0 --status draft --tag primary
+--summary "..."`; `--set key=value` adds any other field. `--tag primary` marks a main reference. Changing metadata
+re-indexes the document (it is part of the stored record).
 
 ## 2. Serve
 ```bash

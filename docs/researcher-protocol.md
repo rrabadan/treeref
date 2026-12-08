@@ -18,6 +18,9 @@ Protocol (narrow to wide):
 3. `get_document_structure(doc, node_id)` to inspect only the promising branch.
 4. `get_page_content(doc, pages)` for the fewest pages that settle the question (hard cap: ~8 pages total unless told otherwise).
 
+## Internal notes
+Documents with kind `internal_note` are analysis notes: not peer-reviewed, often drafts, and usually the main reference for the analysis. For analysis-specific questions look at documents tagged `primary` first (`list_documents(tags_any=["primary"])`). When you cite a note, add its version and status from `get_document`: `(<document name>, v1r0 draft, p.36)`. Numbers in a draft may have changed later. If a note and a published paper disagree, report both values with their citations and do not pick one.
+
 ## Cited papers that are not indexed
 If a page cites work you need ("Ref. [54]"), use `get_references(doc, label="54")`. Check `indexed_as` first: if the paper is indexed, read it with the normal protocol.
 If it is not indexed (`indexed: false`) you cannot index it (only the orchestrator can). Decide whether the answer *depends* on it:

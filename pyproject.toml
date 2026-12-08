@@ -5,6 +5,7 @@ requires-python = ">=3.12"
 dependencies = [
     "mcp>=1.19,<2",
     "pageindex[claude]>=0.8.4",
+    "pymupdf4llm>=2.2",
 ]
 
 [dependency-groups]

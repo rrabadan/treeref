@@ -8,7 +8,7 @@ import json
 import tempfile
 from pathlib import Path
 
-from . import config, trim
+from . import config, extract, trim
 
 # Fields that legitimately change between INSPIRE fetches; never a reason to re-index.
 VOLATILE_KEYS = ("citation_count", "citation_count_on", "indexed_with", "published", "journal")
@@ -29,6 +29,52 @@ def load_meta(pdf: Path) -> dict:
     return meta
 
 
+STATUSES = ("draft", "reviewed", "approved", "superseded")
+
+
+def add_metadata_args(ap: argparse.ArgumentParser) -> None:
+    g = ap.add_argument_group("metadata (single PDF only; overrides and updates the .meta.json sidecar)")
+    g.add_argument("--title")
+    g.add_argument("--kind", help="e.g. internal_note (default for non-INSPIRE: unknown)")
+    g.add_argument("--experiment", help="e.g. LHCb")
+    g.add_argument("--year", type=int)
+    g.add_argument("--report-number", dest="report_number")
+    g.add_argument("--version", help="document version, e.g. v1r0")
+    g.add_argument("--status", choices=STATUSES)
+    g.add_argument("--summary", help="one or two sentences on what the document covers")
+    g.add_argument("--tag", action="append", default=[],
+                   help="repeatable; 'primary' marks a main reference")
+    g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="any other metadata field (value parsed as JSON if possible)")
+
+
+def apply_cli_metadata(meta: dict, args: argparse.Namespace) -> tuple[dict, bool]:
+    """Overlay CLI metadata on the sidecar's. Returns (meta, changed)."""
+    meta = dict(meta)
+    changed = False
+    for key in ("title", "kind", "experiment", "year", "report_number", "version", "status",
+                "summary"):
+        val = getattr(args, key, None)
+        if val is not None:
+            meta[key] = val
+            changed = True
+    if args.tag:
+        tags = [str(t) for t in meta.get("tags") or []]   # keep order: reordering would re-index
+        meta["tags"] = tags + [t for t in dict.fromkeys(args.tag) if t not in tags]
+        changed = True
+    for item in args.set:
+        key, sep, raw = item.partition("=")
+        if not sep or not key.strip():
+            raise SystemExit(f"error: --set expects KEY=VALUE, got {item!r}")
+        try:
+            val = json.loads(raw)
+        except ValueError:
+            val = raw
+        meta[key.strip()] = val
+        changed = True
+    return meta, changed
+
+
 def stored(client, name: str):
     try:
         doc_id = client.get_document_id(name)
@@ -43,7 +89,7 @@ def _stable(meta: dict) -> dict:
 
 def ingest_pdf(client, pdf: Path, meta: dict, mode: str = "flash",
                force: bool = False, trim_authors: bool = True,
-               model: str = "") -> tuple[str, int]:
+               model: str = "", extractor: str = "auto") -> tuple[str, int]:
     """Index one PDF. Returns (status, tokens) with status in
     {"skipped", "indexed", "reindexed"}. Skips when file hash and stable metadata match.
 
@@ -54,6 +100,12 @@ def ingest_pdf(client, pdf: Path, meta: dict, mode: str = "flash",
     meta = {k: v for k, v in meta.items()
             if k not in ("indexed_pages", "trimmed", "trim_version")}
     meta["sha256"] = sha256(pdf)
+    if extractor == "auto":
+        # internal notes are LaTeX/Word analysis documents whose numbers and tables matter
+        extractor = extract.NAME if meta.get("kind") == "internal_note" else "pypdf2"
+    meta.pop("text_extractor", None)
+    if extractor == extract.NAME:
+        meta["text_extractor"] = extract.NAME   # part of the stable metadata: switching re-indexes
     if model:
         meta["indexed_with"] = model   # provenance only; switching models alone never re-indexes
     keep, trim_meta = trim.analyse(pdf) if trim_authors else (None, {})
@@ -68,10 +120,12 @@ def ingest_pdf(client, pdf: Path, meta: dict, mode: str = "flash",
         status = "reindexed"
     if keep:  # the trimmed copy is only an input: PageIndex stores page text, not the PDF
         with tempfile.TemporaryDirectory(prefix="treeref-") as tmp:
-            res = client.submit_document(str(trim.materialize(pdf, keep, Path(tmp))),
-                                         mode=mode, metadata=meta)
+            with extract.use(extractor):
+                res = client.submit_document(str(trim.materialize(pdf, keep, Path(tmp))),
+                                             mode=mode, metadata=meta)
     else:
-        res = client.submit_document(str(pdf), mode=mode, metadata=meta)
+        with extract.use(extractor):
+            res = client.submit_document(str(pdf), mode=mode, metadata=meta)
     tokens = (res.get("usage") or {}).get("total_tokens") or 0
     return status, int(tokens)
 
@@ -86,11 +140,19 @@ def main() -> None:
                          "LiteLLM id with API keys, e.g. gemini/gemini-2.5-flash")
     ap.add_argument("--keep-authors", action="store_true",
                     help="do not trim a trailing collaboration author list")
+    ap.add_argument("--extractor", choices=["auto", "pypdf2", extract.NAME], default="auto",
+                    help="stored page-text extractor; auto = pymupdf4llm for internal notes "
+                         "(keeps symbols, numbers, tables), PyPDF2 otherwise")
+    add_metadata_args(ap)
     args = ap.parse_args()
 
     pdfs: list[Path] = []
     for p in args.paths:
         pdfs += sorted(p.glob("*.pdf")) if p.is_dir() else [p]
+    _, wants_meta = apply_cli_metadata({}, args)
+    if wants_meta and len(pdfs) != 1:
+        raise SystemExit("error: metadata flags apply to exactly one PDF; "
+                         f"got {len(pdfs)} (use per-file .meta.json sidecars for several)")
     try:
         config.require_credentials(args.index_model)
     except config.ModelConfigError as e:
@@ -98,8 +160,13 @@ def main() -> None:
     client = config.make_client(args.index_model)
     for pdf in pdfs:
         print(f"{pdf.name}: ", end="", flush=True)
-        status, tokens = ingest_pdf(client, pdf, load_meta(pdf), args.mode, args.force,
-                                      trim_authors=not args.keep_authors, model=args.index_model)
+        meta, changed = apply_cli_metadata(load_meta(pdf), args)
+        if changed:   # persist, so a plain re-run keeps the metadata instead of re-indexing
+            pdf.with_suffix(".meta.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2))
+        status, tokens = ingest_pdf(client, pdf, meta, args.mode, args.force,
+                                      trim_authors=not args.keep_authors, model=args.index_model,
+                                      extractor=args.extractor)
         print(f"{status}" + (f" ({tokens} tokens)" if tokens else ""))
 
 

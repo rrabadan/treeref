@@ -35,6 +35,11 @@ with a hierarchical tree index. Work narrow-to-wide, and cite everything.
    later papers citing the document. If a needed paper is not indexed, subagents must NOT
    try to index it: report its inspire_id and why it matters. Only the orchestrator
    calls request_indexing (enforced budget, graph-only), then polls indexing_status.
+6. Internal notes (kind internal_note) are not peer-reviewed, often drafts, and usually the
+   main reference for the analysis. For analysis questions check documents tagged "primary"
+   first (list_documents(tags_any=["primary"])). Cite a note with its version and status from
+   get_document: (document name, v1r0 draft, p.36). If a note and a published paper
+   disagree, report both with citations; do not pick one.
 Always cite as (document name, page N). If page text looks garbled (equations,
 tables, figures), say so rather than guessing. Report what you did NOT find.
 Do not conclude "not in the library" after one attempt: rephrase with synonyms
@@ -57,6 +62,13 @@ ORCHESTRATOR LOOP (only for the agent that spawns researcher subagents; research
   "progress so far" and "pages already read" plus the new document name.
 - Budget is shared and enforced server-side; have researchers block only on papers their answer
   depends on, not tangential ones. Never grant request_indexing to researchers.
+ON-DEMAND INDEXING OF A USER'S PDF (orchestrator only, never researchers; only when the user asks):
+- Run from the TreeRef project directory: uv run python -m service.ingest <pdf> --kind
+  internal_note --title "..." --experiment ... --year ... --report-number ... --version ...
+  --status draft|reviewed|approved --tag primary --summary "...". Ask the user for missing
+  title/version/status instead of guessing; tag "primary" only if they say it is a main reference.
+- Before running, tell the user the page count and the cost (about 3k indexing tokens per
+  page, so 100 pages is roughly 300k). Afterwards call reload_library.
 Full text: docs/orchestrator-protocol.md.
 """
 
